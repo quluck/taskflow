@@ -1,0 +1,310 @@
+{% extends 'base.html' %}
+
+{% block title %}Дашборд{% endblock %}
+
+{% block content %}
+<h2 class="mb-4">Аналитика по задачам</h2>
+
+<!-- Блок выбора отдела -->
+<div class="row mb-4">
+    <div class="col-md-4">
+        <label for="departmentFilter" class="form-label">Подразделение</label>
+        <select id="departmentFilter" class="form-select">
+            {% if is_lead %}
+                <option value="">Все отделы</option>
+                {% for dept in departments %}
+                    <option value="{{ dept.id }}">{{ dept.name }}</option>
+                {% endfor %}
+            {% else %}
+                {% for dept in headed_departments %}
+                    <option value="{{ dept.id }}">{{ dept.name }}</option>
+                {% endfor %}
+            {% endif %}
+        </select>
+    </div>
+</div>
+
+<!-- Карточки с метриками -->
+<div class="row mb-4" id="metricsCards">
+    <div class="col-md-3">
+        <div class="card text-white bg-primary">
+            <div class="card-body">
+                <h6 class="card-title">Всего задач</h6>
+                <h2 id="totalTasks">0</h2>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-white bg-success">
+            <div class="card-body">
+                <h6 class="card-title">Выполнено</h6>
+                <h2 id="completedTasks">0</h2>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-white bg-danger">
+            <div class="card-body">
+                <h6 class="card-title">Просрочено</h6>
+                <h2 id="overdueTasks">0</h2>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-3">
+        <div class="card text-white bg-info">
+            <div class="card-body">
+                <h6 class="card-title">Общее время (ч)</h6>
+                <h2 id="totalHours">0.0</h2>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Диаграммы -->
+<div class="row mb-4">
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">Статусы задач</div>
+            <div class="card-body">
+                <canvas id="statusChart" width="400" height="300"></canvas>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">Приоритеты и просрочка</div>
+            <div class="card-body">
+                <canvas id="priorityChart" width="400" height="300"></canvas>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Таблица сотрудников отдела -->
+<div class="card mb-4">
+    <div class="card-header">Сотрудники отдела</div>
+    <div class="card-body">
+        <table class="table table-hover" id="employeesTable">
+            <thead>
+                <tr>
+                    <th>Сотрудник</th>
+                    <th>Должность</th>
+                    <th>Выполнено</th>
+                    <th>В работе</th>
+                    <th>Просрочено</th>
+                    <th>Затрачено часов</th>
+                    <th>Среднее время на задачу</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Рейтинг сотрудников -->
+<div class="row">
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">🏆 Лидеры по выполненным задачам</div>
+            <div class="card-body">
+                <ol id="topCompleted" class="list-group list-group-numbered"></ol>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">⏱️ Самые продуктивные (по времени)</div>
+            <div class="card-body">
+                <ol id="topProductive" class="list-group list-group-numbered"></ol>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Модальное окно просроченных задач -->
+<div class="modal fade" id="overdueModal" tabindex="-1">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header bg-danger text-white">
+        <h5 class="modal-title"><i class="bi bi-exclamation-triangle"></i> Просроченные задачи</h5>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <table class="table table-sm table-hover" id="overdueTable">
+          <thead>
+            <tr><th>Задача</th><th>Проект</th><th>Срок</th><th>Просрочка (дней)</th><th>Приоритет</th><th>Статус</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Закрыть</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script>
+let statusChart, priorityChart;
+
+function getDepartmentId() {
+    return document.getElementById('departmentFilter').value;
+}
+
+function loadDashboard() {
+    const deptId = getDepartmentId();
+    let url = '/api/tasks/';
+    // если выбран конкретный отдел, фильтруем по department назначенного сотрудника
+    if (deptId) {
+        url += `?assigned_to__department=${deptId}`;
+    }
+
+    axios.get(url)
+        .then(response => {
+            const tasks = response.data.results;
+            const now = new Date();
+
+            // Просроченные задачи
+            const overdueTasks = tasks.filter(t => {
+                if (!t.deadline) return false;
+                if (t.status === 'COMPLETED' || t.status === 'CANCELLED') return false;
+                return new Date(t.deadline) < now;
+            });
+
+            // Заполняем метрики
+            document.getElementById('totalTasks').textContent = tasks.length;
+            document.getElementById('completedTasks').textContent = tasks.filter(t => t.status === 'COMPLETED').length;
+            document.getElementById('overdueTasks').textContent = overdueTasks.length;
+            const totalHours = tasks.reduce((sum, t) => sum + parseFloat(t.actual_hours || 0), 0);
+            document.getElementById('totalHours').textContent = totalHours.toFixed(1);
+
+            // Круговая диаграмма статусов
+            const statusCounts = {};
+            tasks.forEach(t => {
+                const s = t.status_display;
+                statusCounts[s] = (statusCounts[s] || 0) + 1;
+            });
+            if (statusChart) statusChart.destroy();
+            const statusCtx = document.getElementById('statusChart').getContext('2d');
+            statusChart = new Chart(statusCtx, {
+                type: 'pie',
+                data: {
+                    labels: Object.keys(statusCounts),
+                    datasets: [{
+                        data: Object.values(statusCounts),
+                        backgroundColor: ['#0d6efd', '#6c757d', '#198754', '#ffc107', '#dc3545', '#0dcaf0']
+                    }]
+                }
+            });
+
+            // Столбчатая диаграмма приоритетов с просрочкой
+            const priorityOrder = ['Низкий', 'Средний', 'Высокий', 'Критический'];
+            const totalByPriority = {};
+            const overdueByPriority = {};
+            tasks.forEach(t => {
+                const p = t.priority_display;
+                totalByPriority[p] = (totalByPriority[p] || 0) + 1;
+            });
+            overdueTasks.forEach(t => {
+                const p = t.priority_display;
+                overdueByPriority[p] = (overdueByPriority[p] || 0) + 1;
+            });
+            const labels = priorityOrder;
+            const totalData = labels.map(l => totalByPriority[l] || 0);
+            const overdueData = labels.map(l => overdueByPriority[l] || 0);
+            if (priorityChart) priorityChart.destroy();
+            const priorityCtx = document.getElementById('priorityChart').getContext('2d');
+            priorityChart = new Chart(priorityCtx, {
+                type: 'bar',
+                data: {
+                    labels: labels,
+                    datasets: [
+                        { label: 'Всего задач', data: totalData, backgroundColor: '#0d6efd' },
+                        { label: 'Просрочено', data: overdueData, backgroundColor: '#dc3545' }
+                    ]
+                },
+                options: {
+                    scales: { y: { beginAtZero: true, stepSize: 1 } }
+                }
+            });
+
+            // Сотрудники отдела: группировка по assigned_to
+            const employeesMap = new Map();
+            tasks.forEach(t => {
+                if (!t.assigned_to) return;
+                const empId = t.assigned_to;
+                if (!employeesMap.has(empId)) {
+                    employeesMap.set(empId, {
+                        name: t.assigned_to_name || '—',
+                        position: t.assigned_to_position || '',
+                        completed: 0,
+                        inProgress: 0,
+                        overdue: 0,
+                        totalActualHours: 0,
+                        taskCount: 0
+                    });
+                }
+                const emp = employeesMap.get(empId);
+                emp.taskCount++;
+                emp.totalActualHours += parseFloat(t.actual_hours || 0);
+                if (t.status === 'COMPLETED') emp.completed++;
+                else if (t.status !== 'CANCELLED') {
+                    emp.inProgress++;
+                    if (overdueTasks.includes(t)) emp.overdue++;
+                }
+            });
+            const employeesArray = Array.from(employeesMap.values()).map(e => ({
+                ...e,
+                avgHours: e.taskCount ? (e.totalActualHours / e.taskCount).toFixed(1) : 0
+            }));
+            const tbody = document.querySelector('#employeesTable tbody');
+            tbody.innerHTML = '';
+            employeesArray.forEach(emp => {
+                tbody.innerHTML += `
+                    <tr>
+                        <td>${emp.name}</td>
+                        <td>${emp.position}</td>
+                        <td>${emp.completed}</td>
+                        <td>${emp.inProgress}</td>
+                        <td>${emp.overdue}</td>
+                        <td>${emp.totalActualHours.toFixed(1)}</td>
+                        <td>${emp.avgHours}</td>
+                    </tr>`;
+            });
+
+            // Рейтинги
+            const topCompleted = [...employeesArray].sort((a,b) => b.completed - a.completed).slice(0,5);
+            const topProductive = [...employeesArray].sort((a,b) => b.totalActualHours - a.totalActualHours).slice(0,5);
+            const topCompList = document.getElementById('topCompleted');
+            topCompList.innerHTML = topCompleted.map(e => `<li class="list-group-item d-flex justify-content-between align-items-center">${e.name} <span class="badge bg-primary rounded-pill">${e.completed}</span></li>`).join('');
+            const topProdList = document.getElementById('topProductive');
+            topProdList.innerHTML = topProductive.map(e => `<li class="list-group-item d-flex justify-content-between align-items-center">${e.name} <span class="badge bg-info rounded-pill">${e.totalActualHours.toFixed(1)} ч</span></li>`).join('');
+
+            // Таблица просроченных задач (модальное окно)
+            const overdueBody = document.querySelector('#overdueTable tbody');
+            overdueBody.innerHTML = '';
+            overdueTasks.forEach(task => {
+                const deadlineDate = new Date(task.deadline);
+                const overdueDays = Math.floor((now - deadlineDate) / (1000 * 60 * 60 * 24));
+                overdueBody.innerHTML += `
+                    <tr>
+                        <td>${task.title}</td>
+                        <td>${task.project_name || '—'}</td>
+                        <td>${deadlineDate.toLocaleString()}</td>
+                        <td class="text-danger fw-bold">${overdueDays}</td>
+                        <td>${task.priority_display}</td>
+                        <td>${task.status_display}</td>
+                    </tr>`;
+            });
+        })
+        .catch(error => console.error('Ошибка загрузки данных дашборда:', error));
+}
+
+document.getElementById('departmentFilter').addEventListener('change', loadDashboard);
+// Инициализация
+loadDashboard();
+</script>
+{% endblock %}
